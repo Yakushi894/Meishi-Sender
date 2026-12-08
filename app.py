@@ -18,6 +18,7 @@ import json
 import os
 import re
 import socket
+import tempfile
 import threading
 import urllib.parse
 from datetime import datetime
@@ -55,6 +56,7 @@ PAGE = """<!DOCTYPE html>
 </style></head><body>
 <h1>やさしく名刺ファイリング ビューワーへ転送</h1>
 <p class="note">送信前に、スマホでビューワーの [転送] → [WiFiで転送] を開いて受信待機にしてください。</p>
+__PERMS__
 __RESULT__
 <div id="dropzone">ここに .dat ファイルをドラッグ＆ドロップでも追加できます</div>
 <form method="post" action="/upload" enctype="multipart/form-data">
@@ -139,9 +141,92 @@ def list_dat_files():
                 if os.path.isfile(p):
                     st = os.stat(p)
                     files.append((name, st.st_size, datetime.fromtimestamp(st.st_mtime)))
-    except FileNotFoundError:
+    except OSError:
         pass
     return files
+
+
+def _probe_write(dirpath):
+    """実際に探りファイルを作って消し、書き込み可否を実測する (ACL 環境でも正確)。"""
+    try:
+        os.makedirs(dirpath, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=dirpath, prefix=".perm_probe_")
+        os.write(fd, b"ok")
+        os.close(fd)
+        os.unlink(tmp)
+        return True
+    except OSError:
+        return False
+
+
+def check_permissions():
+    """フォルダ権限の実測結果を返す。
+
+    DATA_DIR: 一覧可否 (read) / 書き込み (write) / 既存 .dat の読み取り (file_read)
+    LOG_DIR: 書き込み (write) / 既存 send.log の読み取り (file_read)
+    """
+    res = {"data": {}, "log": {}}
+    try:
+        names = os.listdir(DATA_DIR)
+        res["data"]["read"] = True
+    except OSError:
+        names = []
+        res["data"]["read"] = False
+    res["data"]["write"] = _probe_write(DATA_DIR)
+    dats = [n for n in names if n.lower().endswith(".dat")]
+    if dats:
+        try:
+            with open(os.path.join(DATA_DIR, dats[0]), "rb") as f:
+                f.read(1)
+            res["data"]["file_read"] = True
+        except OSError:
+            res["data"]["file_read"] = False
+    else:
+        res["data"]["file_read"] = None
+    res["log"]["write"] = _probe_write(LOG_DIR)
+    if os.path.exists(LOG_FILE):
+        try:
+            with open(LOG_FILE, "rb") as f:
+                f.read(1)
+            res["log"]["file_read"] = True
+        except OSError:
+            res["log"]["file_read"] = False
+    else:
+        res["log"]["file_read"] = None
+    return res
+
+
+def render_perm_status():
+    r = check_permissions()
+
+    def mark(v):
+        if v is None:
+            return '<span style="color:#aaa;">―</span>'
+        return '<span class="ok">○</span>' if v else '<span class="ng">×</span>'
+
+    problems = []
+    if not r["data"]["read"]:
+        problems.append("データフォルダが読めません（一覧が出ません）")
+    if r["data"]["file_read"] is False:
+        problems.append(".dat ファイルが読み取れません（送信できません）")
+    if not r["data"]["write"]:
+        problems.append("データフォルダへ書き込めません（アップロードが保存できません）")
+    if not r["log"]["write"]:
+        problems.append("ログフォルダへ書き込めません（送信ログが残りません）")
+    if r["log"]["file_read"] is False:
+        problems.append("ログファイルが読み取れません（ダウンロードできません）")
+    warn = ""
+    if problems:
+        warn = '<p class="ng">' + "<br>".join("⚠ " + html.escape(p) for p in problems) + "</p>"
+    return (
+        '<table style="margin:.5em 0;">'
+        f"<tr><th>データフォルダ ({html.escape(DATA_DIR)})</th>"
+        f"<td>一覧 {mark(r['data']['read'])}</td><td>書込 {mark(r['data']['write'])}</td>"
+        f"<td>.dat 読取 {mark(r['data']['file_read'])}</td></tr>"
+        f"<tr><th>ログフォルダ ({html.escape(LOG_DIR)})</th>"
+        f"<td>書込 {mark(r['log']['write'])}</td><td>ログ読取 {mark(r['log']['file_read'])}</td><td></td></tr>"
+        "</table>" + warn
+    )
 
 
 def render(result_html="", selected=None):
@@ -157,7 +242,8 @@ def render(result_html="", selected=None):
         )
     tail = read_log_tail()
     return (
-        PAGE.replace("__RESULT__", result_html)
+        PAGE.replace("__PERMS__", render_perm_status())
+        .replace("__RESULT__", result_html)
         .replace("__ROWS__", rows)
         .replace("__LOGTAIL__", html.escape(tail) if tail else "(まだログがありません)")
     )
@@ -197,7 +283,10 @@ def do_send(params):
         socket.inet_aton(ip)
     except OSError:
         return False, [f"IP アドレスの形式が不正です: {ip}"]
-    data = open(path, "rb").read()
+    try:
+        data = open(path, "rb").read()
+    except OSError as e:
+        return False, [f"ファイルが読み取れません: {name} ({e})"]
     log.append(f"送信先 {ip} / ファイル {name} ({len(data):,} バイト)")
     ports = AUTO_PORTS if port_sel == "auto" else (int(port_sel),)
     for p in ports:
