@@ -1,0 +1,13 @@
+services:
+  meishi-sender:
+    build: .
+    image: yuichi894/meishi-sender:latest
+    container_name: meishi-sender
+    ports:
+      - "8080:8080"
+    volumes:
+      # .dat ファイルを置くフォルダ (読み取り専用でOK)
+      - ./data:/data:ro
+      # 送信ログの保存先 (書き込み必須。WebGUIの「送信ログをダウンロード」で取得)
+      - ./logs:/logs
+    restart: unless-stopped
