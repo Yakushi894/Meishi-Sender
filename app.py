@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """やさしく名刺ファイリング ビューワー (mdc.ymfv) への転送データ送信ツール。
 
-DATA_DIR (既定 /data) に置かれた *.dat (実体は iCARD 形式 ZIP) を選び、
-スマホの LAN IP へ TCP 送信するだけの小さな WebGUI。
+DATA_DIR (既定 /data) にある *.dat (実体は iCARD 形式 ZIP) を選び、
+スマホの LAN IP へ TCP 送信する小さな WebGUI。
+.dat はフォルダに置くほか、画面からのアップロード / ドラッグ&ドロップでも追加できる。
 依存は Python 標準ライブラリのみ。
 
 使い方:
-  1. 送信したい .dat を DATA_DIR に置く (NAS の共有フォルダ等から)
+  1. 送信したい .dat を DATA_DIR に置くか、画面からアップロードする
   2. スマホでビューワーを起動し [転送] -> [WiFiで転送] を開いて受信待機にする
   3. この画面で .dat とスマホの IP を選んで [送信]
   ポートは 52865 -> 52864 の順に自動で試す (手動指定も可)。
+  送信・アップロードの記録は LOG_DIR/send.log に残り、画面からダウンロードできる。
 """
 import html
+import json
 import os
+import re
 import socket
 import threading
 import urllib.parse
@@ -24,11 +28,88 @@ LOG_DIR = os.environ.get("LOG_DIR", "/logs")
 LOG_FILE = os.path.join(LOG_DIR, "send.log")
 PORT = int(os.environ.get("PORT", "8080"))
 AUTO_PORTS = (52865, 52864)
+MAX_UPLOAD = 256 * 1024 * 1024  # 256MB
 _log_lock = threading.Lock()
+
+PAGE = """<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>名刺ビューワー転送</title>
+<style>
+ body { font-family: sans-serif; background:#1a1a1a; color:#eee; margin:2em auto; max-width:720px; padding:0 1em; }
+ body.dragover { outline:3px dashed #e8912d; outline-offset:-8px; }
+ h1 { font-size:1.2em; border-bottom:2px solid #e8912d; padding-bottom:.3em; }
+ h2 { font-size:1em; margin-top:1.5em; }
+ table { width:100%; border-collapse:collapse; margin:1em 0; }
+ th, td { border:1px solid #444; padding:.4em .6em; text-align:left; }
+ th { background:#2a2a2a; }
+ input[type=text] { background:#222; color:#eee; border:1px solid #555; padding:.4em; width:12em; }
+ select { background:#222; color:#eee; border:1px solid #555; padding:.4em; }
+ button { background:#e8912d; color:#111; border:0; padding:.6em 2em; font-size:1em; cursor:pointer; }
+ button:hover { background:#ffa63d; }
+ button.sub { background:#444; color:#eee; padding:.4em 1.2em; font-size:.9em; }
+ pre { background:#111; border:1px solid #444; padding:1em; white-space:pre-wrap; }
+ .ok { color:#7dd87d; } .ng { color:#ff8080; }
+ .note { color:#aaa; font-size:.9em; }
+ #dropzone { border:2px dashed #555; padding:1.2em; text-align:center; color:#aaa; margin:1em 0; }
+</style></head><body>
+<h1>やさしく名刺ファイリング ビューワーへ転送</h1>
+<p class="note">送信前に、スマホでビューワーの [転送] → [WiFiで転送] を開いて受信待機にしてください。</p>
+__RESULT__
+<div id="dropzone">ここに .dat ファイルをドラッグ＆ドロップでも追加できます</div>
+<form method="post" action="/upload" enctype="multipart/form-data">
+<p><input type="file" name="datfile" accept=".dat">
+<button type="submit" class="sub">アップロード</button></p>
+</form>
+<form method="post" action="/send">
+<table>
+<tr><th></th><th>ファイル</th><th>サイズ</th><th>更新日時</th></tr>
+__ROWS__
+</table>
+<p>スマホの IP アドレス: <input type="text" name="ip" placeholder="192.168.1.23" required>
+ポート: <select name="port">
+<option value="auto">自動 (52865 → 52864)</option>
+<option value="52865">52865</option>
+<option value="52864">52864</option>
+</select></p>
+<p><button type="submit">送信</button></p>
+</form>
+<p><a href="/log" style="color:#e8912d;">送信ログをダウンロード</a></p>
+<h2>最近のログ</h2>
+<pre>__LOGTAIL__</pre>
+<script>
+(function () {
+  var dz = document.getElementById('dropzone');
+  function stop(e) { e.preventDefault(); e.stopPropagation(); }
+  ['dragenter', 'dragover'].forEach(function (ev) {
+    document.addEventListener(ev, function (e) { stop(e); document.body.classList.add('dragover'); });
+  });
+  ['dragleave', 'drop'].forEach(function (ev) {
+    document.addEventListener(ev, function (e) { stop(e); document.body.classList.remove('dragover'); });
+  });
+  document.addEventListener('drop', function (e) {
+    var files = e.dataTransfer.files;
+    if (!files || !files.length) return;
+    var f = files[0];
+    if (!/\.dat$/i.test(f.name)) { alert('.dat ファイルだけアップロードできます'); return; }
+    var fd = new FormData();
+    fd.append('datfile', f);
+    dz.textContent = 'アップロード中: ' + f.name;
+    fetch('/upload', { method: 'POST', body: fd, headers: { 'X-Fetch': '1' } })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (j.ok) { location.href = '/?sel=' + encodeURIComponent(j.name); }
+        else { alert('アップロード失敗: ' + (j.error || '')); dz.textContent = 'ここに .dat ファイルをドラッグ＆ドロップでも追加できます'; }
+      })
+      .catch(function (err) { alert('アップロード失敗: ' + err); });
+  });
+})();
+</script>
+</body></html>"""
 
 
 def log_event(lines, ok=None):
-    """送信ログを永続ファイルへ追記する (1行ごとにタイムスタンプ付き)。"""
+    """ログを永続ファイルへ追記する (1行ごとにタイムスタンプ付き)。"""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     mark = "" if ok is None else (" [成功]" if ok else " [失敗]")
     try:
@@ -48,46 +129,6 @@ def read_log_tail(n=15):
     except OSError:
         return ""
 
-PAGE = """<!DOCTYPE html>
-<html lang="ja"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>名刺ビューワー転送</title>
-<style>
- body {{ font-family: sans-serif; background:#1a1a1a; color:#eee; margin:2em auto; max-width:720px; padding:0 1em; }}
- h1 {{ font-size:1.2em; border-bottom:2px solid #e8912d; padding-bottom:.3em; }}
- table {{ width:100%; border-collapse:collapse; margin:1em 0; }}
- th, td {{ border:1px solid #444; padding:.4em .6em; text-align:left; }}
- th {{ background:#2a2a2a; }}
- tr.sel td {{ background:#33302a; }}
- input[type=text] {{ background:#222; color:#eee; border:1px solid #555; padding:.4em; width:12em; }}
- select {{ background:#222; color:#eee; border:1px solid #555; padding:.4em; }}
- button {{ background:#e8912d; color:#111; border:0; padding:.6em 2em; font-size:1em; cursor:pointer; }}
- button:hover {{ background:#ffa63d; }}
- pre {{ background:#111; border:1px solid #444; padding:1em; white-space:pre-wrap; }}
- .ok {{ color:#7dd87d; }} .ng {{ color:#ff8080; }}
- .note {{ color:#aaa; font-size:.9em; }}
-</style></head><body>
-<h1>やさしく名刺ファイリング ビューワーへ転送</h1>
-<p class="note">送信前に、スマホでビューワーの [転送] → [WiFiで転送] を開いて受信待機にしてください。</p>
-{result}
-<form method="post" action="/send">
-<table>
-<tr><th></th><th>ファイル</th><th>サイズ</th><th>更新日時</th></tr>
-{rows}
-</table>
-<p>スマホの IP アドレス: <input type="text" name="ip" placeholder="192.168.1.23" required>
-ポート: <select name="port">
-<option value="auto">自動 (52865 → 52864)</option>
-<option value="52865">52865</option>
-<option value="52864">52864</option>
-</select></p>
-<p><button type="submit">送信</button></p>
-</form>
-<p><a href="/log">送信ログをダウンロード</a></p>
-<h2 style="font-size:1em;">最近のログ</h2>
-<pre>{logtail}</pre>
-</body></html>"""
-
 
 def list_dat_files():
     files = []
@@ -103,22 +144,22 @@ def list_dat_files():
     return files
 
 
-def render(result_html=""):
+def render(result_html="", selected=None):
     rows = ""
     files = list_dat_files()
     if not files:
-        rows = '<tr><td colspan="4">.dat ファイルがありません（DATA_DIR に置いてください）</td></tr>'
+        rows = '<tr><td colspan="4">.dat ファイルがありません（フォルダに置くか、上のアップロード／ドラッグ＆ドロップで追加してください）</td></tr>'
     for i, (name, size, mtime) in enumerate(files):
-        checked = " checked" if i == 0 else ""
+        checked = " checked" if (name == selected or (selected is None and i == 0)) else ""
         rows += (
             f'<tr><td><input type="radio" name="file" value="{html.escape(name, quote=True)}"{checked}></td>'
             f"<td>{html.escape(name)}</td><td>{size:,}</td><td>{mtime:%Y-%m-%d %H:%M}</td></tr>"
         )
     tail = read_log_tail()
-    return PAGE.format(
-        result=result_html,
-        rows=rows,
-        logtail=html.escape(tail) if tail else "(まだログがありません)",
+    return (
+        PAGE.replace("__RESULT__", result_html)
+        .replace("__ROWS__", rows)
+        .replace("__LOGTAIL__", html.escape(tail) if tail else "(まだログがありません)")
     )
 
 
@@ -147,7 +188,6 @@ def do_send(params):
     ip = params.get("ip", [""])[0].strip()
     port_sel = params.get("port", ["auto"])[0]
     log = []
-    # パストラバーサル防止: DATA_DIR 直下のファイル名のみ許可
     if not name or os.path.basename(name) != name:
         return False, ["ファイルの指定が不正です"]
     path = os.path.join(DATA_DIR, name)
@@ -168,9 +208,60 @@ def do_send(params):
     return False, log
 
 
+def parse_multipart_file(body, content_type):
+    """multipart/form-data から name="datfile" の (filename, bytes) を取り出す。"""
+    m = re.search(r"boundary=([^;]+)", content_type or "")
+    if not m:
+        return None, None
+    boundary = m.group(1).strip().strip('"').encode()
+    delimiter = b"--" + boundary
+    for part in body.split(delimiter):
+        if b'name="datfile"' not in part:
+            continue
+        head, sep, content = part.partition(b"\r\n\r\n")
+        if not sep:
+            continue
+        fm = re.search(rb'filename="([^"]*)"', head)
+        if not fm:
+            continue
+        filename = fm.group(1).decode("utf-8", errors="replace")
+        if content.endswith(b"\r\n"):
+            content = content[:-2]
+        return filename, content
+    return None, None
+
+
+def do_upload(filename, content):
+    """アップロードされた .dat を DATA_DIR へ保存する。(ok, message) を返す。"""
+    if filename is None:
+        return False, "ファイルが含まれていません"
+    name = os.path.basename(filename.replace("\\", "/"))
+    if not name.lower().endswith(".dat"):
+        return False, ".dat ファイルだけアップロードできます"
+    if len(content) > MAX_UPLOAD:
+        return False, f"ファイルが大きすぎます (上限 {MAX_UPLOAD // (1024 * 1024)}MB)"
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(os.path.join(DATA_DIR, name), "wb") as f:
+            f.write(content)
+    except OSError as e:
+        return False, f"保存に失敗しました ({e})"
+    log_event([f"アップロード: {name} ({len(content):,} バイト)"], ok=True)
+    return True, name
+
+
 class Handler(BaseHTTPRequestHandler):
+    def _send_html(self, text):
+        body = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
-        if self.path == "/log":
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/log":
             try:
                 body = open(LOG_FILE, "rb").read()
             except OSError:
@@ -184,7 +275,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path == "/health":
+        if parsed.path == "/health":
             body = b"ok"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
@@ -192,14 +283,43 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        body = render().encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        qs = urllib.parse.parse_qs(parsed.query)
+        self._send_html(render(selected=qs.get("sel", [None])[0]))
 
     def do_POST(self):
+        if self.path == "/upload":
+            length = int(self.headers.get("Content-Length", 0))
+            if length > MAX_UPLOAD + 1024 * 1024:
+                self.send_error(413, "too large")
+                return
+            body = self.rfile.read(length)
+            filename, content = parse_multipart_file(
+                body, self.headers.get("Content-Type", "")
+            )
+            ok, msg = do_upload(filename, content if content is not None else b"")
+            if self.headers.get("X-Fetch"):
+                payload = (
+                    {"ok": True, "name": msg}
+                    if ok
+                    else {"ok": False, "error": msg}
+                )
+                data = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            elif ok:
+                self.send_response(303)
+                self.send_header(
+                    "Location", "/?sel=" + urllib.parse.quote(msg)
+                )
+                self.end_headers()
+            else:
+                self._send_html(
+                    render(f'<p class="ng">アップロード失敗: {html.escape(msg)}</p>')
+                )
+            return
         if self.path != "/send":
             self.send_error(404)
             return
@@ -210,17 +330,12 @@ class Handler(BaseHTTPRequestHandler):
         cls = "ok" if ok else "ng"
         mark = "成功" if ok else "失敗"
         result = f'<p class="{cls}">送信結果: {mark}</p><pre>{html.escape(chr(10).join(log))}</pre>'
-        body = render(result).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_html(render(result, selected=params.get("file", [None])[0]))
 
     def log_message(self, fmt, *args):
         pass
 
 
 if __name__ == "__main__":
-    print(f"DATA_DIR={DATA_DIR} PORT={PORT}", flush=True)
+    print(f"DATA_DIR={DATA_DIR} LOG_DIR={LOG_DIR} PORT={PORT}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

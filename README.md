@@ -5,8 +5,10 @@ iCARD 形式 ZIP) を WiFi 経由で送るための小さな Docker + WebGUI ツ
 
 ## 使い方
 
-1. `data/` フォルダに送信したい `.dat` を置く (NAS の共有フォルダに置いて
-   コンテナへマウントする形でも可)
+1. 送信したい `.dat` を用意する。置き方は3通り:
+   - `data/` フォルダに置く (NAS の共有フォルダに置いてコンテナへマウントする形でも可)
+   - 画面のアップロードボタンから追加する
+   - 画面へドラッグ＆ドロップで追加する (どちらも `data/` に保存される)
 2. スマホでビューワーを起動し、[転送] → [WiFiで転送] を開いて受信待機にする
    (画面にスマホの IP アドレスが表示される)
 3. `docker compose up -d` で起動し、ブラウザで `http://<ホスト>:8080/` を開く
@@ -19,8 +21,8 @@ iCARD 形式 ZIP) を WiFi 経由で送るための小さな Docker + WebGUI ツ
 
 - `app.py` : Python 標準ライブラリのみの単一ファイル Web アプリ
 - `Dockerfile` : python:3.12-alpine ベース
-- `docker-compose.yml` : `./data` を `/data` へ読み取り専用マウント、
-  `./logs` を `/logs` へマウント (書き込み必須)
+- `docker-compose.yml` : `./data` を `/data` へ、 `./logs` を `/logs` へ
+  マウント (どちらも書き込み必須)
 
 ## 注意
 

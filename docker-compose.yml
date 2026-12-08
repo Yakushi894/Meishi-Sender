@@ -6,8 +6,8 @@ services:
     ports:
       - "8080:8080"
     volumes:
-      # .dat ファイルを置くフォルダ (読み取り専用でOK)
-      - ./data:/data:ro
+      # .dat ファイルを置くフォルダ (アップロード保存のため書き込み必須)
+      - ./data:/data
       # 送信ログの保存先 (書き込み必須。WebGUIの「送信ログをダウンロード」で取得)
       - ./logs:/logs
     restart: unless-stopped
