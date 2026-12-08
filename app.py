@@ -249,6 +249,35 @@ def render(result_html="", selected=None):
     )
 
 
+BLOCK = 1036  # 受信側 (公式ビューワー) の固定ブロック長
+PAYLOAD_PER_BLOCK = 1024
+
+
+def frame_data(data):
+    """公式ビューワーの WiFi 受信形式にフレーム化する。
+
+    実機の受信コード解析 (2026-12-08) で判明した形式:
+    - 全ブロック 1036 バイト固定。受信側は 1036 バイト溜めてから処理する
+    - 先頭ブロック: byte[0]=0x0A、byte[4..7]=総バイト数 (u32 LE)
+    - データブロック: byte[0]=0x0B、byte[4..5]=ペイロード長 (u16 LE, 最大1024)、
+      byte[12..] にペイロード。末尾ブロックも 1036 バイトにゼロ詰めする
+    - 接続を閉じると受信側が「書込済み長 == 宣言した総長」を照合して取り込む
+    """
+    out = bytearray()
+    head = bytearray(BLOCK)
+    head[0] = 0x0A
+    head[4:8] = len(data).to_bytes(4, "little")
+    out += head
+    for i in range(0, len(data), PAYLOAD_PER_BLOCK):
+        chunk = data[i : i + PAYLOAD_PER_BLOCK]
+        blk = bytearray(BLOCK)
+        blk[0] = 0x0B
+        blk[4:6] = len(chunk).to_bytes(2, "little")
+        blk[12 : 12 + len(chunk)] = chunk
+        out += blk
+    return bytes(out)
+
+
 def try_send(ip, port, data, log):
     try:
         s = socket.create_connection((ip, port), timeout=5)
@@ -287,10 +316,14 @@ def do_send(params):
         data = open(path, "rb").read()
     except OSError as e:
         return False, [f"ファイルが読み取れません: {name} ({e})"]
-    log.append(f"送信先 {ip} / ファイル {name} ({len(data):,} バイト)")
+    framed = frame_data(data)
+    log.append(
+        f"送信先 {ip} / ファイル {name} ({len(data):,} バイト"
+        f" → フレーム化 {len(framed):,} バイト / {len(framed) // BLOCK} ブロック)"
+    )
     ports = AUTO_PORTS if port_sel == "auto" else (int(port_sel),)
     for p in ports:
-        if try_send(ip, p, data, log):
+        if try_send(ip, p, framed, log):
             log.append("送信完了。スマホ側の画面で取り込み結果を確認してください。")
             return True, log
     log.append("どちらのポートにも接続できませんでした。スマホが受信待機画面か確認してください。")
